@@ -1,166 +1,427 @@
-// Copyright (c) 2019-present Anonymous275.
-// BeamMP Launcher code is not in the public domain and is not free software.
-// One must be granted explicit permission by the copyright holder in order to modify or distribute any part of the source or binaries.
-// Anything else is prohibited. Modified works may not be published and have be upstreamed to the official repository.
-///
-/// Created by Anonymous275 on 7/16/2020
-///
+/*
+ Copyright (C) 2024 BeamMP Ltd., BeamMP team and contributors.
+ Licensed under AGPL-3.0 (or later), see <https://www.gnu.org/licenses/>.
+ SPDX-License-Identifier: AGPL-3.0-or-later
+*/
 
-#include <nlohmann/json.hpp>
-#include <httplib.h>
 #include "zip_file.h"
-#include <windows.h>
-#include "Discord/discord_info.h"
-#include "Network/network.h"
-#include "Security/Init.h"
-#include <filesystem>
-#include "Startup.h"
-#include "hashpp.h"
+#include <charconv>
+#include <cstring>
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+#include <string>
+#if defined(_WIN32)
+#elif defined(__linux__)
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <libproc.h>
+#include <unistd.h>
+#endif // __APPLE__
+#include "Http.h"
 #include "Logger.h"
+#include "Network/network.hpp"
+#include "Options.h"
+#include "Security/Init.h"
+#include "Startup.h"
+#include "Utils.h"
+#include "hashpp.h"
+#include <filesystem>
 #include <fstream>
 #include <thread>
-#include "Http.h"
-
 
 extern int TraceBack;
-bool Dev = false;
 int ProxyPort = 0;
 
 namespace fs = std::filesystem;
 
-VersionParser::VersionParser(const std::string& from_string) {
-    std::string token;
-    std::istringstream tokenStream(from_string);
-    while (std::getline(tokenStream, token, '.')) {
-        data.emplace_back(std::stol(token));
-        split.emplace_back(token);
+struct Version {
+    uint8_t major;
+    uint8_t minor;
+    uint8_t patch;
+    Version(uint8_t major, uint8_t minor, uint8_t patch);
+    Version(const std::array<uint8_t, 3>& v);
+};
+
+std::array<uint8_t, 3> VersionStrToInts(const std::string& str) {
+    std::array<uint8_t, 3> Version;
+    std::stringstream ss(str);
+    for (uint8_t& i : Version) {
+        std::string Part;
+        std::getline(ss, Part, '.');
+        std::from_chars(&*Part.begin(), &*Part.begin() + Part.size(), i);
+    }
+    return Version;
+}
+
+bool IsOutdated(const Version& Current, const Version& Newest) {
+    if (Newest.major > Current.major) {
+        return true;
+    } else if (Newest.major == Current.major && Newest.minor > Current.minor) {
+        return true;
+    } else if (Newest.major == Current.major && Newest.minor == Current.minor && Newest.patch > Current.patch) {
+        return true;
+    } else {
+        return false;
     }
 }
 
-std::strong_ordering VersionParser::operator<=>(
-        const VersionParser& rhs) const noexcept {
-    size_t const fields = std::min(data.size(), rhs.data.size());
-    for (size_t i = 0; i != fields; ++i) {
-        if (data[i] == rhs.data[i]) continue;
-        else if (data[i] < rhs.data[i]) return std::strong_ordering::less;
-        else return std::strong_ordering::greater;
-    }
-    if (data.size() == rhs.data.size()) return std::strong_ordering::equal;
-    else if (data.size() > rhs.data.size()) return std::strong_ordering::greater;
-    else return std::strong_ordering::less;
+Version::Version(uint8_t major, uint8_t minor, uint8_t patch)
+    : major(major)
+    , minor(minor)
+    , patch(patch) { }
+
+Version::Version(const std::array<uint8_t, 3>& v)
+    : Version(v[0], v[1], v[2]) {
 }
 
-bool VersionParser::operator==(const VersionParser& rhs) const noexcept {
-    return std::is_eq(*this <=> rhs);
+beammp_fs_string GetEN() {
+#if defined(_WIN32)
+    return L"BeamMP-Launcher.exe";
+#elif defined(__linux__)
+    return "BeamMP-Launcher";
+#endif
 }
 
-
-std::string GetEN(){
-    return "BeamMP-Launcher.exe";
+std::string GetVer() {
+    return "2.8";
 }
-std::string GetVer(){
-    return "2.0";
-}
-std::string GetPatch(){
-    return ".85";
+std::string GetPatch() {
+    return ".1";
 }
 
-std::string GetEP(char*P){
-    static std::string Ret = [&](){
-        std::string path(P);
-        return path.substr(0, path.find_last_of("\\/") + 1);
-    } ();
+beammp_fs_string GetEP(const beammp_fs_char* P) {
+    static beammp_fs_string Ret = [&]() {
+        beammp_fs_string path(P);
+        return path.substr(0, path.find_last_of(beammp_wide("\\/")) + 1);
+    }();
     return Ret;
 }
-void ReLaunch(int argc,char*args[]){
-    std::string Arg;
-    for(int c = 2; c <= argc; c++){
-        Arg += " ";
-        Arg += args[c-1];
+
+fs::path GetBP(const beammp_fs_char* P) {
+    fs::path fspath = {};
+#if defined(_WIN32)
+    beammp_fs_char path[256];
+    GetModuleFileNameW(nullptr, path, sizeof(path));
+    fspath = path;
+#elif defined(__linux__)
+    fspath = fs::canonical("/proc/self/exe");
+#elif defined(__APPLE__)
+    pid_t pid = getpid();
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    // While this is fine for a raw executable,
+    // an application bundle is read-only and these files
+    // should instead be placed in Application Support.
+    proc_pidpath(pid, path, sizeof(path));
+    fspath = std::string(path);
+#else
+    fspath = beammp_fs_string(P);
+#endif
+    fspath = fs::weakly_canonical(fspath.string() + "/..");
+#if defined(_WIN32)
+    return fspath.wstring();
+#else
+    return fspath.string();
+#endif
+}
+
+#if defined(_WIN32)
+void ReLaunch() {
+    std::wstring Arg;
+    for (int c = 2; c <= options.argc; c++) {
+        Arg += Utils::ToWString(options.argv[c - 1]);
+        Arg += L" ";
     }
+    info("Relaunch!");
     system("cls");
-    ShellExecute(nullptr,"runas",(GetEP() + GetEN()).c_str(),Arg.c_str(),nullptr,SW_SHOWNORMAL);
-    ShowWindow(GetConsoleWindow(),0);
+    ShellExecuteW(nullptr, L"runas", (GetBP() / GetEN()).c_str(), Arg.c_str(), nullptr, SW_SHOWNORMAL);
+    ShowWindow(GetConsoleWindow(), 0);
     std::this_thread::sleep_for(std::chrono::seconds(1));
     exit(1);
 }
-void URelaunch(int argc,char* args[]){
-    std::string Arg;
-    for(int c = 2; c <= argc; c++){
-        Arg += " ";
-        Arg += args[c-1];
+void URelaunch() {
+    std::wstring Arg;
+    for (int c = 2; c <= options.argc; c++) {
+        Arg += Utils::ToWString(options.argv[c - 1]);
+        Arg += L" ";
     }
-    ShellExecute(nullptr,"open",(GetEP() + GetEN()).c_str(),Arg.c_str(),nullptr,SW_SHOWNORMAL);
-    ShowWindow(GetConsoleWindow(),0);
+    ShellExecuteW(nullptr, L"open", (GetBP() / GetEN()).c_str(), Arg.c_str(), nullptr, SW_SHOWNORMAL);
+    ShowWindow(GetConsoleWindow(), 0);
     std::this_thread::sleep_for(std::chrono::seconds(1));
     exit(1);
 }
-void CheckName(int argc,char* args[]){
-    std::string DN = GetEN(),CDir = args[0],FN = CDir.substr(CDir.find_last_of('\\')+1);
-    if(FN != DN){
-        if(fs::exists(DN))remove(DN.c_str());
-        if(fs::exists(DN))ReLaunch(argc,args);
-        std::rename(FN.c_str(), DN.c_str());
-        URelaunch(argc,args);
+#elif defined(__linux__)
+void ReLaunch() {
+    std::string Arg;
+    for (int c = 2; c <= options.argc; c++) {
+        Arg += options.argv[c - 1];
+        Arg += " ";
+    }
+    info("Relaunch!");
+    system("clear");
+    int ret = execv((GetBP() / GetEN()).c_str(), const_cast<char**>(options.argv));
+    if (ret < 0) {
+        error(std::string("execv() failed with: ") + strerror(errno) + ". Failed to relaunch");
+        exit(1);
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    exit(1);
+}
+void URelaunch() {
+    int ret = execv((GetBP() / GetEN()).c_str(), const_cast<char**>(options.argv));
+    if (ret < 0) {
+        error(std::string("execv() failed with: ") + strerror(errno) + ". Failed to relaunch");
+        exit(1);
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    exit(1);
+}
+#endif
+
+void CheckName() {
+#if defined(_WIN32)
+    std::wstring DN = GetEN(), CDir = Utils::ToWString(options.executable_name), FN = CDir.substr(CDir.find_last_of('\\') + 1);
+#elif defined(__linux__)
+    std::string DN = GetEN(), CDir = options.executable_name, FN = CDir.substr(CDir.find_last_of('/') + 1);
+#endif
+    if (FN != DN) {
+        if (fs::exists(DN))
+            fs::remove(DN.c_str());
+        if (fs::exists(DN))
+            ReLaunch();
+        fs::rename(FN.c_str(), DN.c_str());
+        URelaunch();
     }
 }
 
-void CheckForUpdates(int argc, char* args[], const std::string& CV) {
+#if defined(_WIN32)
+#include <wincrypt.h>
+#include <wintrust.h>
+#include <softpub.h>
+#include <iostream>
+
+#pragma comment(lib, "wintrust.lib")
+#pragma comment(lib, "crypt32.lib")
+
+bool CheckThumbprint(std::filesystem::path filepath)
+{
+    HCERTSTORE hStore = NULL;
+    HCRYPTMSG hMsg = NULL;
+
+    if (!CryptQueryObject(
+        CERT_QUERY_OBJECT_FILE,
+        filepath.wstring().c_str(),
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+        CERT_QUERY_FORMAT_FLAG_BINARY,
+        0,
+        NULL, NULL, NULL,
+        &hStore,
+        &hMsg,
+        NULL))
+    {
+        return false;
+    }
+
+    DWORD dwSignerInfo = 0;
+    if (!CryptMsgGetParam(hMsg, CMSG_SIGNER_INFO_PARAM, 0, NULL, &dwSignerInfo) || dwSignerInfo == 0)
+        return false;
+
+    PCMSG_SIGNER_INFO pSignerInfo = (PCMSG_SIGNER_INFO)LocalAlloc(LPTR, dwSignerInfo);
+    if (!CryptMsgGetParam(hMsg, CMSG_SIGNER_INFO_PARAM, 0, pSignerInfo, &dwSignerInfo))
+    {
+        LocalFree(pSignerInfo);
+        return false;
+    }
+
+    CERT_INFO certInfo = {};
+    certInfo.Issuer = pSignerInfo->Issuer;
+    certInfo.SerialNumber = pSignerInfo->SerialNumber;
+
+    PCCERT_CONTEXT pCertContext = CertFindCertificateInStore(
+        hStore,
+        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+        0,
+        CERT_FIND_SUBJECT_CERT,
+        &certInfo,
+        NULL);
+
+    if (!pCertContext)
+    {
+        LocalFree(pSignerInfo);
+        return false;
+    }
+
+    BYTE hash[64];
+    DWORD hashSize = sizeof(hash);
+
+    bool match = false;
+    if (CertGetCertificateContextProperty(pCertContext, CERT_SHA256_HASH_PROP_ID, hash, &hashSize))
+    {
+        std::string pubKeyData(
+            reinterpret_cast<const char*>(pCertContext->pCertInfo->SubjectPublicKeyInfo.PublicKey.pbData),
+            pCertContext->pCertInfo->SubjectPublicKeyInfo.PublicKey.cbData
+        );
+
+        std::string pubKeyHash = Utils::GetSha256HashReallyFast(pubKeyData, L"PubKey");
+        debug("pub key hash: " + pubKeyHash);
+
+        std::string fileThumbprint;
+        for (DWORD i = 0; i < hashSize; i++)
+        {
+            char buf[3];
+            sprintf_s(buf, "%02x", hash[i]);
+            fileThumbprint += buf;
+        }
+
+        debug("File thumbprint: " +fileThumbprint);
+        debug(filepath);
+
+        if (fileThumbprint == "937f055b713de69416926ed4651d65219a0a0e77d7a78c1932c007e14326da33" && pubKeyHash == "2afad4a5773b0ac449f48350ce0d09c372be0d5bcbaa6d01332ce000baffde99"){
+            match = true;
+        }
+    }
+
+    CertFreeCertificateContext(pCertContext);
+    CertCloseStore(hStore, 0);
+    LocalFree(pSignerInfo);
+
+    return match;
+}
+#include <windows.h>
+#include <wintrust.h>
+#include <Softpub.h>
+#include <filesystem>
+#include <string>
+
+#pragma comment(lib, "wintrust")
+
+bool VerifySignature(const std::filesystem::path& filePath)
+{
+    std::wstring path = filePath.wstring();
+
+    WINTRUST_FILE_INFO fileInfo = {};
+    fileInfo.cbStruct = sizeof(WINTRUST_FILE_INFO);
+    fileInfo.pcwszFilePath = path.c_str();
+    fileInfo.hFile = NULL;
+    fileInfo.pgKnownSubject = NULL;
+
+    WINTRUST_DATA winTrustData = {};
+    winTrustData.cbStruct = sizeof(WINTRUST_DATA);
+    winTrustData.dwUIChoice = WTD_UI_NONE;
+    winTrustData.dwUnionChoice = WTD_CHOICE_FILE;
+    winTrustData.pFile = &fileInfo;
+
+    winTrustData.dwStateAction = WTD_STATEACTION_VERIFY;
+
+    GUID policyGUID = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+
+    LONG status = WinVerifyTrust(
+        NULL,
+        &policyGUID,
+        &winTrustData
+    );
+
+    debug(filePath);
+    debug("Signature check code: " + std::to_string(status));
+
+    winTrustData.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(NULL, &policyGUID, &winTrustData);
+
+    return (status == CERT_E_UNTRUSTEDROOT);
+}
+#endif
+
+void CheckForUpdates(const std::string& CV) {
     std::string LatestHash = HTTP::Get("https://backend.beammp.com/sha/launcher?branch=" + Branch + "&pk=" + PublicKey);
     std::string LatestVersion = HTTP::Get(
-            "https://backend.beammp.com/version/launcher?branch=" + Branch + "&pk=" + PublicKey);
+        "https://backend.beammp.com/version/launcher?branch=" + Branch + "&pk=" + PublicKey);
+
+    std::regex sha256_pattern(R"(^[a-fA-F0-9]{64}$)");
+    std::smatch match;
+
+    if (LatestHash.length() != 64 || !std::regex_match(LatestHash, match, sha256_pattern)) {
+        error("Invalid hash from backend, skipping update check.");
+        debug("Launcher hash in question: " + LatestHash);
+        return;
+    }
 
     transform(LatestHash.begin(), LatestHash.end(), LatestHash.begin(), ::tolower);
-    std::string EP(GetEP() + GetEN()), Back(GetEP() + "BeamMP-Launcher.back");
+    beammp_fs_string BP(GetBP() / GetEN()), Back(GetBP() / beammp_wide("BeamMP-Launcher.back"));
 
-    std::string FileHash = hashpp::get::getFileHash(hashpp::ALGORITHMS::SHA2_256, EP);
+    std::string FileHash = Utils::GetSha256HashReallyFastFile(BP);
 
-    if (FileHash != LatestHash && VersionParser(LatestVersion) > VersionParser(GetVer()+GetPatch())) {
-        info("Launcher update found!");
-        fs::remove(Back);
-        fs::rename(EP, Back);
-        info("Downloading Launcher update " + LatestHash);
-        HTTP::Download(
-                "https://backend.beammp.com/builds/launcher?download=true"
-                "&pk=" +
-                PublicKey + "&branch=" + Branch,
-                EP);
-        URelaunch(argc, args);
-    } else info("Launcher version is up to date");
+    if (FileHash != LatestHash && IsOutdated(Version(VersionStrToInts(GetVer() + GetPatch())), Version(VersionStrToInts(LatestVersion)))) {
+        if (!options.no_update) {
+            info("Launcher update " + LatestVersion + " found!");
+#if defined(__linux__)
+            error("Auto update is NOT implemented for the Linux version. Please update manually ASAP as updates contain security patches.");
+#else
+            info("Downloading Launcher update " + LatestHash);
+            std::wstring DownloadLocation = GetBP() / (beammp_wide("new_") + GetEN());
+            if (HTTP::Download(
+                    "https://backend.beammp.com/builds/launcher?download=true"
+                    "&pk="
+                        + PublicKey + "&branch=" + Branch,
+                    DownloadLocation, LatestHash)) {
+                if (!VerifySignature(DownloadLocation) || !CheckThumbprint(DownloadLocation)) {
+                    std::error_code ec;
+                    fs::remove(DownloadLocation, ec);
+                    if (ec) {
+                        error("Failed to remove broken launcher update");
+                    }
+                    throw std::runtime_error("The authenticity of the updated launcher could not be verified, it was corrupted or tampered with.");
+                }
+
+                info("Update signature is valid");
+
+                std::error_code ec;
+                fs::remove(Back, ec);
+                if (ec == std::errc::permission_denied) {
+                    error("Failed to remove old backup file: " + ec.message() + ". Using alternative name.");
+                    fs::rename(BP, Back + beammp_wide(".") + Utils::ToWString(FileHash.substr(0, 8)));
+                } else {
+                    fs::rename(BP, Back);
+                }
+                fs::rename(GetBP() / (beammp_wide("new_") + GetEN()), BP);
+                URelaunch();
+            } else {
+                if (fs::exists(DownloadLocation)) {
+                    std::error_code error_code;
+                    fs::remove(DownloadLocation, error_code);
+                    if (error_code) {
+                        error("Failed to remove broken launcher update");
+                    }
+                }
+                throw std::runtime_error("Failed to download the launcher update! Please try manually updating it, https://docs.beammp.com/FAQ/Update-launcher/");
+            }
+#endif
+        } else {
+            warn("Launcher update was found, but not updating because --no-update or --dev was specified.");
+        }
+    } else
+        info("Launcher version is up to date. Latest version: " + LatestVersion);
     TraceBack++;
 }
 
-void CustomPort(int argc, char* argv[]){
-    if(argc > 1){
-        std::string Port = argv[1];
-        if(Port.find_first_not_of("0123456789") == std::string::npos){
-            if(std::stoi(Port) > 1000){
-                DEFAULT_PORT = std::stoi(Port);
-                warn("Running on custom port : " + std::to_string(DEFAULT_PORT));
-            }
-        }
-        if(argc > 2)Dev = true;
-    }
-}
-
-void LinuxPatch(){
+#ifdef _WIN32
+void LinuxPatch() {
     HKEY hKey = nullptr;
     LONG result = RegOpenKeyEx(HKEY_CURRENT_USER, R"(Software\Wine)", 0, KEY_READ, &hKey);
-    if (result != ERROR_SUCCESS || getenv("USER") == nullptr)return;
+    if (result != ERROR_SUCCESS || getenv("USER") == nullptr)
+        return;
     RegCloseKey(hKey);
     info("Wine/Proton Detected! If you are on windows delete HKEY_CURRENT_USER\\Software\\Wine in regedit");
     info("Applying patches...");
 
     result = RegCreateKey(HKEY_CURRENT_USER, R"(Software\Valve\Steam\Apps\284160)", &hKey);
 
-    if (result != ERROR_SUCCESS){
+    if (result != ERROR_SUCCESS) {
         fatal(R"(failed to create HKEY_CURRENT_USER\Software\Valve\Steam\Apps\284160)");
         return;
     }
 
     result = RegSetValueEx(hKey, "Name", 0, REG_SZ, (BYTE*)"BeamNG.drive", 12);
 
-    if (result != ERROR_SUCCESS){
+    if (result != ERROR_SUCCESS) {
         fatal(R"(failed to create the value "Name" under HKEY_CURRENT_USER\Software\Valve\Steam\Apps\284160)");
         return;
     }
@@ -168,159 +429,135 @@ void LinuxPatch(){
 
     info("Patched!");
 }
+#endif
 
-void InitLauncher(int argc, char* argv[]) {
-    system("cls");
+#if defined(_WIN32)
+
+void InitLauncher() {
     SetConsoleTitleA(("BeamMP Launcher v" + std::string(GetVer()) + GetPatch()).c_str());
-    InitLog();
-    CheckName(argc, argv);
+    SetConsoleOutputCP(CP_UTF8);
+    _setmode(_fileno(stdout), _O_U8TEXT);
+    debug("Launcher Version : " + GetVer() + GetPatch());
+    CheckName();
     LinuxPatch();
     CheckLocalKey();
-    ConfigInit();
-    CustomPort(argc, argv);
-    Discord_Main();
-    CheckForUpdates(argc, argv, std::string(GetVer()) + GetPatch());
+    CheckForUpdates(std::string(GetVer()) + GetPatch());
+}
+#elif defined(__linux__)
+
+void InitLauncher() {
+    info("BeamMP Launcher v" + GetVer() + GetPatch());
+    CheckName();
+    CheckLocalKey();
+    CheckForUpdates(std::string(GetVer()) + GetPatch());
+}
+#endif
+
+size_t DirCount(const fs::path& path) {
+    return (size_t)std::distance(fs::directory_iterator { path }, fs::directory_iterator {});
 }
 
-size_t DirCount(const std::filesystem::path& path){
-    return (size_t)std::distance(std::filesystem::directory_iterator{path}, std::filesystem::directory_iterator{});
-}
-
-void CheckMP(const std::string& Path) {
-    if (!fs::exists(Path))return;
+void CheckMP(const beammp_fs_string& Path) {
+    if (!fs::exists(Path))
+        return;
     size_t c = DirCount(fs::path(Path));
     try {
-        for (auto& p : fs::directory_iterator(Path)){
-            if(p.exists() && !p.is_directory()){
+        for (auto& p : fs::directory_iterator(Path)) {
+            if (p.exists() && !p.is_directory()) {
                 std::string Name = p.path().filename().string();
-                for(char&Ch : Name)Ch = char(tolower(Ch));
-                if(Name != "beammp.zip")fs::remove(p.path());
+                for (char& Ch : Name)
+                    Ch = char(tolower(Ch));
+                if (Name != "beammp.zip")
+                    fs::remove(p.path());
             }
         }
     } catch (...) {
         fatal("We were unable to clean the multiplayer mods folder! Is the game still running or do you have something open in that folder?");
     }
-
 }
 
-void EnableMP(){
-    std::string File(GetGamePath() + "mods/db.json");
-    if(!fs::exists(File))return;
+void EnableMP() {
+    beammp_fs_string File(GetGamePath() / beammp_wide("mods/db.json"));
+    if (!fs::exists(File))
+        return;
     auto Size = fs::file_size(File);
-    if(Size < 2)return;
+    if (Size < 2)
+        return;
     std::ifstream db(File);
-    if(db.is_open()) {
+    if (db.is_open()) {
         std::string Data(Size, 0);
         db.read(&Data[0], Size);
         db.close();
         nlohmann::json d = nlohmann::json::parse(Data, nullptr, false);
-        if(Data.at(0) != '{' || d.is_discarded()) {
-            //error("Failed to parse " + File); //TODO illegal formatting
+        if (Data.at(0) != '{' || d.is_discarded()) {
+            // error("Failed to parse " + File); //TODO illegal formatting
             return;
         }
-        if(d.contains("mods") && d["mods"].contains("multiplayerbeammp")){
+        if (d.contains("mods") && d["mods"].contains("multiplayerbeammp")) {
             d["mods"]["multiplayerbeammp"]["active"] = true;
             std::ofstream ofs(File);
-            if(ofs.is_open()){
+            if (ofs.is_open()) {
                 ofs << d.dump();
                 ofs.close();
-            }else{
-                error("Failed to write " + File);
+            } else {
+                error(beammp_wide("Failed to write ") + File);
             }
         }
     }
 }
 
-void PreGame(const std::string& GamePath){
+void PreGame(const beammp_fs_string& GamePath) {
     std::string GameVer = CheckVer(GamePath);
     info("Game Version : " + GameVer);
-    
-    CheckMP(GetGamePath() + "mods/multiplayer");
 
-    if(!Dev) {
+    CheckMP(GetGamePath() / beammp_wide("mods/multiplayer"));
+    info(beammp_wide("Game user path: ") + beammp_fs_string(GetGamePath()));
+
+    if (!options.no_download) {
         std::string LatestHash = HTTP::Get("https://backend.beammp.com/sha/mod?branch=" + Branch + "&pk=" + PublicKey);
         transform(LatestHash.begin(), LatestHash.end(), LatestHash.begin(), ::tolower);
         LatestHash.erase(std::remove_if(LatestHash.begin(), LatestHash.end(),
-                               [](auto const& c ) -> bool { return !std::isalnum(c); } ), LatestHash.end());
+                             [](auto const& c) -> bool { return !std::isalnum(c); }),
+            LatestHash.end());
 
-        try {
-            if (!fs::exists(GetGamePath() + "mods/multiplayer")) {
-                fs::create_directories(GetGamePath() + "mods/multiplayer");
-            }
-            EnableMP();
-        }catch(std::exception&e){
-            fatal(e.what());
+        std::regex sha256_pattern(R"(^[a-fA-F0-9]{64}$)");
+        std::smatch match;
+
+        if (LatestHash.length() != 64 || !std::regex_match(LatestHash, match, sha256_pattern)) {
+            error("Invalid hash from backend, skipping mod update check.");
+            debug("Mod hash in question: " + LatestHash);
+            return;
         }
 
-        std::string ZipPath(GetGamePath() + R"(mods\multiplayer\BeamMP.zip)");
+        try {
+            if (!fs::exists(GetGamePath() / beammp_wide("mods/multiplayer"))) {
+                fs::create_directories(GetGamePath() / beammp_wide("mods/multiplayer"));
+            }
+            EnableMP();
+        } catch (std::exception& e) {
+            fatal(e.what());
+        }
+#if defined(_WIN32)
+        std::wstring ZipPath(GetGamePath() / LR"(mods\multiplayer\BeamMP.zip)");
+#elif defined(__linux__)
+        // Linux version of the game cant handle mods with uppercase names
+        std::string ZipPath(GetGamePath() / R"(mods/multiplayer/beammp.zip)");
+#endif
 
-        std::string FileHash = hashpp::get::getFileHash(hashpp::ALGORITHMS::SHA2_256, ZipPath);
+        std::string FileHash = fs::exists(ZipPath) ? Utils::GetSha256HashReallyFastFile(ZipPath) : "";
 
         if (FileHash != LatestHash) {
             info("Downloading BeamMP Update " + LatestHash);
             HTTP::Download("https://backend.beammp.com/builds/client?download=true"
-                           "&pk=" + PublicKey + "&branch=" + Branch, ZipPath);
+                           "&pk="
+                    + PublicKey + "&branch=" + Branch,
+                ZipPath, LatestHash);
         }
 
-        std::string Target(GetGamePath() + "mods/unpacked/beammp");
+        beammp_fs_string Target(GetGamePath() / beammp_wide("mods/unpacked/beammp"));
 
-        if(fs::is_directory(Target)) {
+        if (fs::is_directory(Target) && !fs::is_directory(Target + beammp_wide("/.git"))) {
             fs::remove_all(Target);
         }
     }
-}
-
-void set_headers(httplib::Response& res) {
-    res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Request-Method", "POST, OPTIONS, GET");
-    res.set_header("Access-Control-Request-Headers", "X-API-Version");
-}
-
-void StartProxy() {
-    std::thread proxy([&](){
-        httplib::Server HTTPProxy;
-        httplib::Headers headers = {
-                {"User-Agent", "BeamMP-Launcher/" + GetVer() + GetPatch()},
-                {"Accept", "*/*"}
-        };
-        std::string pattern = "/:any1";
-        for (int i = 2; i <= 4; i++) {
-            HTTPProxy.Get(pattern, [&](const httplib::Request &req, httplib::Response &res) {
-                httplib::Client cli("https://backend.beammp.com");
-                set_headers(res);
-                if (req.has_header("X-BMP-Authentication")) {
-                    headers.emplace("X-BMP-Authentication", PrivateKey);
-                }
-                if (req.has_header("X-API-Version")) {
-                    headers.emplace("X-API-Version", req.get_header_value("X-API-Version"));
-                }
-                if (auto cli_res = cli.Get(req.path, headers); cli_res) {
-                    res.set_content(cli_res->body, cli_res->get_header_value("Content-Type"));
-                } else {
-                    res.set_content(to_string(cli_res.error()), "text/plain");
-                }
-            });
-
-            HTTPProxy.Post(pattern, [&](const httplib::Request &req, httplib::Response &res) {
-                httplib::Client cli("https://backend.beammp.com");
-                set_headers(res);
-                if (req.has_header("X-BMP-Authentication")) {
-                    headers.emplace("X-BMP-Authentication", PrivateKey);
-                }
-                if (req.has_header("X-API-Version")) {
-                    headers.emplace("X-API-Version", req.get_header_value("X-API-Version"));
-                }
-                if (auto cli_res = cli.Post(req.path, headers, req.body,
-                                            req.get_header_value("Content-Type")); cli_res) {
-                    res.set_content(cli_res->body, cli_res->get_header_value("Content-Type"));
-                } else {
-                    res.set_content(to_string(cli_res.error()), "text/plain");
-                }
-            });
-            pattern += "/:any" + std::to_string(i);
-        }
-        ProxyPort = HTTPProxy.bind_to_any_port("0.0.0.0");
-        HTTPProxy.listen_after_bind();
-    });
-    proxy.detach();
 }

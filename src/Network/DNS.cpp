@@ -1,31 +1,42 @@
-// Copyright (c) 2019-present Anonymous275.
-// BeamMP Launcher code is not in the public domain and is not free software.
-// One must be granted explicit permission by the copyright holder in order to modify or distribute any part of the source or binaries.
-// Anything else is prohibited. Modified works may not be published and have be upstreamed to the official repository.
-///
-/// Created by Anonymous275 on 9/25/2020
-///
+/*
+ Copyright (C) 2024 BeamMP Ltd., BeamMP team and contributors.
+ Licensed under AGPL-3.0 (or later), see <https://www.gnu.org/licenses/>.
+ SPDX-License-Identifier: AGPL-3.0-or-later
+*/
+
 
 #include <string>
+
+#if defined(_WIN32)
 #include <winsock2.h>
+#elif defined(__linux__)
+#include "linuxfixes.h"
+#include <arpa/inet.h>
+#include <netdb.h>
+#endif
+
 #include "Logger.h"
 
-std::string GetAddr(const std::string&IP){
-    if(IP.find_first_not_of("0123456789.") == -1)return IP;
+std::string GetAddr(const std::string& IP) {
+    if (IP.find_first_not_of("0123456789.") == -1)
+        return IP;
+    hostent* host;
+#ifdef _WIN32
     WSADATA wsaData;
-    hostent *host;
-    if(WSAStartup(514, &wsaData) != 0){
+    if (WSAStartup(514, &wsaData) != 0) {
         error("WSA Startup Failed!");
         WSACleanup();
         return "";
     }
+#endif
+
     host = gethostbyname(IP.c_str());
-    if(!host){
+    if (!host) {
         error("DNS lookup failed! on " + IP);
         WSACleanup();
         return "DNS";
     }
-    std::string Ret = inet_ntoa(*((struct in_addr *)host->h_addr));
+    std::string Ret = inet_ntoa(*((struct in_addr*)host->h_addr));
     WSACleanup();
     return Ret;
 }
